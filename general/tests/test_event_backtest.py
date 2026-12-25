@@ -16,10 +16,12 @@ import pandas as pd
 from app.scripts.binance_announcements import (
     body_text,
     classify,
+    delisting_terms,
     effective_time,
     events_from_article,
     symbols_from,
 )
+from app.scripts.delisting_feasibility import feasible
 from app.scripts.event_backtest import (
     MINUTE_COLUMNS,
     MINUTE_KEY,
@@ -220,6 +222,83 @@ def test_verdict_needs_both_periods():
     assert verdict(table.iloc[:1]).iloc[0]["решение"] == "REJECTED"
 
 
+BAN = "Users are not allowed to open new positions for the aforementioned contract(s) "
+
+
+def test_delisting_terms_per_symbol():
+    # Построчно, «время : список»; у символов разные сроки.
+    text = ("Binance Futures will close all positions and conduct an automatic settlement "
+            "on the following perpetual contract(s) as below: 2025-12-05 09:00 (UTC) : USDⓈ-M "
+            "SXPUSDT and MILKUSDT perpetual contracts 2025-12-05 09:30 (UTC) : USDⓈ-M OBOLUSDT "
+            "perpetual contracts The contracts will be delisted after the settlement is complete. "
+            "Please Note: " + BAN + "as below: 2025-12-05 08:30 (UTC) : USDⓈ-M SXPUSDT and "
+            "MILKUSDT perpetual contracts 2025-12-05 09:00 (UTC) : USDⓈ-M OBOLUSDT perpetual "
+            "contracts During the final hour")
+    terms = delisting_terms(text, "OBOL")
+    assert terms["no_open_at_utc"] == "2025-12-05T09:00:00Z"
+    assert terms["settle_at_utc"] == "2025-12-05T09:30:00Z"
+    assert delisting_terms(text, "MILK")["no_open_at_utc"] == "2025-12-05T08:30:00Z"
+    # Символа в списках нет — пусто, а не чужое время.
+    assert delisting_terms(text, "TOKEN")["no_open_at_utc"] == ""
+
+    # «Список at время, and список at время».
+    text = ("Binance Futures will close all positions on the STPTUSDT and MBLUSDT perpetual "
+            "contracts at 2024-05-13 09:00 (UTC) , and RADUSDT perpetual contracts at "
+            "2024-05-14 09:00 (UTC). The contracts will be delisted after")
+    assert delisting_terms(text, "MBL")["settle_at_utc"] == "2024-05-13T09:00:00Z"
+    assert delisting_terms(text, "RAD")["settle_at_utc"] == "2024-05-14T09:00:00Z"
+
+    # «respectively», запрета в тексте нет.
+    text = ("Binance Futures will conduct an automatic settlement on the RAYUSDT and SRMUSDT "
+            "Contracts at 2022-11-15 04:00 and 2022-11-15 04:30 (UTC) respectively. We will "
+            "delist these contracts after")
+    assert delisting_terms(text, "SRM")["settle_at_utc"] == "2022-11-15T04:30:00Z"
+    assert delisting_terms(text, "SRM")["no_open_at_utc"] == ""
+
+
+def test_delisting_ban_ignores_foreign_times():
+    # Срок маркет-мейкеров — не наш.
+    text = ("Users are not allowed to open new non-reduce only orders for the aforementioned "
+            "contract(s) starting from 2026-12-15 11:15 (UTC) . Please note that certain market "
+            "makers may be excluded until 30 minutes prior. These market makers will not be "
+            "allowed to open new non-reduce only orders starting from 2026-12-17 08:30 (UTC) : "
+            "USDⓈ-M GUAUSDT Perpetual Contracts")
+    assert delisting_terms(text, "GUA")["no_open_at_utc"] == "2026-12-15T11:15:00Z"
+    # Закрытие арбитражного бота — тоже.
+    text = (BAN + "starting from 2024-12-09 08:30 (UTC) . At 2024-12-09 09:00 (UTC) , Binance "
+            "Funding Rate Arbitrage Bot will close all strategies on the XEMUSDT symbols.")
+    assert delisting_terms(text, "XEM")["no_open_at_utc"] == "2024-12-09T08:30:00Z"
+
+
+def test_delisting_leverage_tiers():
+    header = "Previous Leverage and Margin Tiers New Leverage and Margin Tiers "
+    text = ("Binance Futures will adjust the leverage and margin tiers of the AAUSDT and BBUSDT "
+            "contracts at 2024-05-06 10:30 (UTC) , as per the tables below. Existing positions "
+            "Updates to Leverage & Margin Tiers: USDⓈ-M AAUSDT Perpetual Contract " + header
+            + "11 - 20x 0 < Position ≤ 5,000 1.00% NA "
+            "1x 5,000 < Position ≤ 2,000,000 50.00% 1x 0 < Position ≤ 1,500,000 50.00% "
+            "USDⓈ-M BBUSDT Perpetual Contract " + header
+            + "21 - 50x 0 < Position ≤ 5,000 1.50% 21x 0 < Position ≤ 5,000 1.50%")
+    aa, bb = delisting_terms(text, "AA"), delisting_terms(text, "BB")
+    assert (aa["max_leverage_before"], aa["max_leverage_after"]) == (20, 1)
+    assert (aa["position_limit_before"], aa["position_limit_after"]) == (2_000_000, 1_500_000)
+    assert (bb["max_leverage_before"], bb["max_leverage_after"]) == (50, 21)
+    assert bb["leverage_change_at_utc"] == "2024-05-06T10:30:00Z"
+    # Символ статьи, которому плечо не меняют.
+    other = delisting_terms(text, "GLMR")
+    assert other["leverage_change_at_utc"] == "" and "max_leverage_before" not in other
+
+
+def test_feasible_variants():
+    trades = pd.DataFrame({"event_id": ["a", "a", "a", "b"],
+                           "entry_ms": [10, 10, 50, 10], "exit_ms": [50, 60, 70, 20]})
+    limit = {"a": 50}
+    assert len(feasible(trades, limit, "все")) == 4
+    # Вход ровно в момент запрета не проходит; событие «b» без запрета — тоже.
+    assert feasible(trades, limit, "вход до запрета").index.tolist() == [0, 1]
+    assert feasible(trades, limit, "удержание до запрета").index.tolist() == [0]
+
+
 def main():
     test_classify_titles()
     test_symbols_from_title_and_body()
@@ -234,6 +313,10 @@ def main():
     test_grid_and_periods()
     test_without_top_and_summary()
     test_verdict_needs_both_periods()
+    test_delisting_terms_per_symbol()
+    test_delisting_ban_ignores_foreign_times()
+    test_delisting_leverage_tiers()
+    test_feasible_variants()
     print("Проверки событийного бэктеста прошли.")
 
 

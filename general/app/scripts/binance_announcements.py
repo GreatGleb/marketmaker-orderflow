@@ -20,6 +20,18 @@
 правка статьи), `sha256` (от заголовка и текста — меняется, если статью
 правили), `article_code`, `title`.
 
+Последние поля (`DELISTING_FIELDS`) заполняются только у
+`futures_delisting`, у каждого символа свои — в одной статье сроки бывают
+разные (`delisting_terms`): `no_open_at_utc` — с какого момента обычному
+счёту нельзя открывать новые позиции, `settle_at_utc` — автоматический
+расчёт и снятие, `leverage_change_at_utc` и плечо с лимитом позиции до и
+после, если в статье есть таблица ступеней. Пусто — в тексте этого нет.
+`effective_at_utc` остался прежним: одно время на статью.
+
+`updated_at_utc` пуст не только у нетронутых статей: анонс о переносе
+OMG (2024-12-14) дополнен более поздней датой, а `lastUpdateTime` у него
+ноль. Пустое поле не доказывает, что текст не меняли.
+
 Почему `updated_at_utc` важен: время вступления в силу берётся из
 **текущей** версии текста. Если статью правили после публикации, оно
 могло появиться или поменяться позже — бэктест такие события по якорю
@@ -64,6 +76,12 @@ EVENT_FIELDS = [
     "event_id", "symbol", "event_type", "announced_at_utc", "effective_at_utc",
     "updated_at_utc", "sha256", "article_code", "title",
 ]
+DELISTING_FIELDS = [
+    "no_open_at_utc", "settle_at_utc", "leverage_change_at_utc",
+    "max_leverage_before", "max_leverage_after",
+    "position_limit_before", "position_limit_after",
+]
+EVENT_FIELDS += DELISTING_FIELDS
 EVENT_TYPES = (
     "spot_listing", "futures_listing", "spot_delisting", "futures_delisting",
     "leverage_change", "funding_change",
@@ -117,6 +135,26 @@ DATETIME_PATTERNS = [
     re.compile(r"(\d{1,2}):(\d\d)(?::\d\d)?\s*\(?UTC\)?\s*(?:on\s+)?"
                r"(20\d\d)[-/.](\d\d)[-/.](\d\d)"),
 ]
+
+
+# Куски статьи о делистинге фьючерса: расчёт, запрет новых позиций, плечо.
+SETTLE_SECTION = re.compile(
+    r"Binance Futures will (?:close all|conduct an automatic|(?:further )?postpone)"
+    r".*?(?=will be (?:delisted|removed) after|delist th(?:is|ese) contract"
+    r"|We will conduct|Please Note|$)", re.IGNORECASE)
+# После «market makers» идут сроки для маркет-мейкеров, нам они не подходят;
+# после «At 20…» — закрытие арбитражного бота Binance.
+NO_OPEN_SECTION = re.compile(
+    r"not (?:be )?(?:allowed|able) to (?:open|place) new .*?"
+    r"(?=market makers|In order to protect|During the final hour"
+    r"|At 20\d\d|$)", re.IGNORECASE)
+LEVERAGE_SECTION = re.compile(
+    r"(?:will adjust|has adjusted) the leverage and margin tiers"
+    r".*?(?=Existing positions|$)", re.IGNORECASE)
+STAMP = re.compile(r"(20\d\d-\d\d-\d\d) (\d\d:\d\d)(?: ?\(UTC\))?( ?:)?")
+TIER_HEADER = "Previous Leverage and Margin Tiers"
+TIER_CELL = re.compile(
+    r"\bNA\b|(?:\d+ - )?(\d+)x [\d,]+ < Position ≤ ([\d,]+) [\d.]+%")
 
 
 def classify(title: str) -> str | None:
@@ -246,6 +284,98 @@ def effective_time(text: str, announced: datetime,
     return hits[0][1] if hits else None
 
 
+def mentions(chunk: str, symbol: str) -> bool:
+    return re.search(rf"(?<![A-Z0-9]){symbol}(?:USDT)?(?![A-Z0-9])", chunk) is not None
+
+
+def section_time(section: re.Match | None, symbol: str) -> datetime | None:
+    """Время символа в куске статьи.
+
+    Три записи: «время : список» построчно, «список at время, and список at
+    время», «A and B at время1 and время2 respectively». Если время одно,
+    оно относится ко всем. Не разобрали — None, а не чужое время.
+    """
+    if section is None:
+        return None
+
+    text = section.group(0)
+    stamps = [(m.start(), m.end(), bool(m.group(3)),
+               datetime.strptime(f"{m.group(1)} {m.group(2)}", "%Y-%m-%d %H:%M")
+               .replace(tzinfo=timezone.utc))
+              for m in STAMP.finditer(text)]
+
+    if not stamps:
+        return None
+
+    if len({s[3] for s in stamps}) == 1:
+        return stamps[0][3]
+
+    if "respectively" in text:
+        order = re.findall(rf"\b({TICKER})USDT\b", text[:stamps[0][0]])
+
+        if len(order) == len(stamps) and symbol in order:
+            return stamps[order.index(symbol)][3]
+
+        return None
+
+    for i, (start, end, listed_after, moment) in enumerate(stamps):
+        if listed_after:
+            stop = stamps[i + 1][0] if i + 1 < len(stamps) else len(text)
+            chunk = text[end:stop]
+        else:
+            chunk = text[stamps[i - 1][1] if i else 0:start]
+
+        if mentions(chunk, symbol):
+            return moment
+
+    return None
+
+
+def tier_limits(text: str, symbol: str) -> dict:
+    """Наибольшее плечо и лимит позиции (USDT) до и после из таблицы символа."""
+    parts = text.split(TIER_HEADER)
+
+    for before, table in zip(parts, parts[1:]):
+        # Название таблицы — хвост текста после последней ячейки прежней.
+        heading = re.split(r"%|Tiers:", before)[-1]
+        # Единственная таблица бывает без названия (REEF, 2025-01-15).
+        unnamed = len(parts) == 2 and "USDT" not in heading
+
+        if not unnamed and not mentions(heading, symbol):
+            continue
+
+        cells = list(TIER_CELL.finditer(table))
+        out = {}
+
+        for label, column in (("before", cells[0::2]), ("after", cells[1::2])):
+            filled = [c for c in column if c.group(1)]
+
+            if filled:
+                # «11 - 20x» — диапазон, нужна верхняя граница.
+                out[f"max_leverage_{label}"] = max(int(c.group(1)) for c in filled)
+                out[f"position_limit_{label}"] = max(
+                    int(c.group(2).replace(",", "")) for c in filled)
+
+        return out
+
+    return {}
+
+
+def delisting_terms(text: str, symbol: str) -> dict:
+    """`DELISTING_FIELDS` одного символа статьи `futures_delisting`."""
+    leverage = LEVERAGE_SECTION.search(text)
+
+    if leverage and not mentions(leverage.group(0), symbol):
+        leverage = None                 # плечо меняют не всем символам статьи
+
+    return {
+        "no_open_at_utc": iso(section_time(NO_OPEN_SECTION.search(text), symbol)),
+        "settle_at_utc": iso(section_time(SETTLE_SECTION.search(text), symbol)),
+        "leverage_change_at_utc": iso(section_time(leverage, symbol)),
+        **tier_limits(text, symbol),
+    }
+
+
 def from_ms(value) -> datetime:
     return datetime.fromtimestamp(int(value) / 1000, tz=timezone.utc)
 
@@ -285,6 +415,8 @@ def events_from_article(detail: dict, announced_ms: int) -> list[dict]:
             "sha256": digest,
             "article_code": code,
             "title": title,
+            **dict.fromkeys(DELISTING_FIELDS, ""),
+            **(delisting_terms(text, symbol) if event_type == "futures_delisting" else {}),
         })
 
     return rows
