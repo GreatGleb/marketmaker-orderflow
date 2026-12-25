@@ -60,13 +60,13 @@ RAW = (timedelta(hours=3), Decimal("-2.25"))
 
 INSERT_BOT = """
     insert into test_bots (
-        id, symbol, balance, is_active,
+        id, symbol, balance, is_active, bot_kind,
         copybot_v3_time_in_minutes, copybot_v3_compound_balance,
         consider_ma_for_open_order, consider_ma_for_close_order,
         copybot_v1_check_for_24h_profitability,
         copybot_v1_exclude_losing_donors, created_at, updated_at
     ) values (
-        :id, '', 1000, true, 720, true, false, false, false, false,
+        :id, '', 1000, true, 'copy_v3', 720, true, false, false, false, false,
         now(), now()
     )
 """

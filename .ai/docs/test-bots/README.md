@@ -30,6 +30,7 @@
 | [17-volume-burst-precision.md](17-volume-burst-precision.md) | Отчёт для трейдера: всплеск объёма перед сквизами — контрольные прогоны и точность на всех парах 24 дней; подтверждён, но не торгуется |
 | [18-live-execution-spec.md](18-live-execution-spec.md) | Требования к боевому исполнению: combined stream `<symbol>@aggTrade`, количество по `MARKET_LOT_SIZE`/`MIN_NOTIONAL`, безопасное закрытие с `reduceOnly` и своим `newClientOrderId`; расхождения нынешнего `binance_bot.py` |
 | [19-live-bot-refactor-backlog.md](19-live-bot-refactor-backlog.md) | Бэклог технического рефакторинга боевого бота по требованиям 18: combined stream, сетка лота, безопасное закрытие. Стратегию не меняет |
+| [20-gold-backtest.md](20-gold-backtest.md) | Золото, отдельно от ботов: тренд 1D и пробой London Open, 2018–2026, издержки ECN и `XAUUSDT`. Критерии до счёта, итог REJECTED |
 
 ## Точка входа в 30 секунд
 
