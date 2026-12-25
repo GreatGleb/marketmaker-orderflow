@@ -31,6 +31,7 @@
 | [18-live-execution-spec.md](18-live-execution-spec.md) | Требования к боевому исполнению: combined stream `<symbol>@aggTrade`, количество по `MARKET_LOT_SIZE`/`MIN_NOTIONAL`, безопасное закрытие с `reduceOnly` и своим `newClientOrderId`; расхождения нынешнего `binance_bot.py` |
 | [19-live-bot-refactor-backlog.md](19-live-bot-refactor-backlog.md) | Бэклог технического рефакторинга боевого бота по требованиям 18: combined stream, сетка лота, безопасное закрытие. Стратегию не меняет |
 | [20-gold-backtest.md](20-gold-backtest.md) | Золото, отдельно от ботов: тренд 1D и пробой London Open, 2018–2026, издержки ECN и `XAUUSDT`. Критерии до счёта, итог REJECTED |
+| [21-us-equities-backtest.md](21-us-equities-backtest.md) | Акции США, отдельно от ботов: смена месяца и откат RSI(2) в аптренде на `SPY`, `QQQ`, `IWM`, 2015–2026, издержки 0.04% и 0.10%. Критерии до счёта, края сверх Buy & Hold нет |
 
 ## Точка входа в 30 секунд
 
